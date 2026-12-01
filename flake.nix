@@ -15,10 +15,17 @@
           packages = [
             (fenix.packages.${system}.complete.withComponents [ "cargo" "clippy" "rust-src" "rustc" "rustfmt" ])
             fenix.packages.${system}.rust-analyzer
+            pkgs.stdenv.cc
+          ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            pkgs.pkg-config
+            pkgs.fontconfig
           ];
           vars = {
             BLIT_DEMO_FONTS = "${pkgs.mononoki}/share/fonts/opentype";
           } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            PKG_CONFIG_PATH =
+              let pc = with pkgs; [ fontconfig freetype expat zlib bzip2 brotli libpng ];
+              in "${pkgs.lib.makeSearchPathOutput "dev" "lib/pkgconfig" pc}:${pkgs.lib.makeSearchPathOutput "dev" "share/pkgconfig" pc}";
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [ fontconfig libxkbcommon wayland ]);
           };
         };

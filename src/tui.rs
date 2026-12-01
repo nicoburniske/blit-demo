@@ -1,10 +1,13 @@
-use blit::{Clip, Sides, Ui, Widget, state};
-use blit_layout::{Align, Sizing, flex};
+use blit::{Sides, StrSource, Ui, Widget, state};
 use blit_tui::{
-    BoundsClip, TuiContext,
+    TuiContext,
     color::Color,
+    layout::{Align, Sizing, flex},
     text::{Text, TextAttributes},
-    widgets::block::{Block, Border, BorderStyle, Title, TitlePosition},
+    widgets::{
+        block::{Block, Border, BorderStyle, Title, TitlePosition},
+        text_input::{TextInput, TextInputResponse, TextInputState},
+    },
 };
 
 use crate::{Platform, Tone};
@@ -20,36 +23,29 @@ impl Platform for TuiContext {
             .border(Border::new(color(border)).style(BorderStyle::Single))
     }
 
-    fn section<'a>(title: &'a str, note: &'a str, content: impl Widget<Self> + 'a) -> impl Widget<Self> + 'a {
+    fn section<'a>(
+        title: &'a str,
+        note: impl Into<StrSource<'a>>,
+        content: impl Widget<Self> + 'a,
+    ) -> impl Widget<Self> + 'a {
+        let note = note.into();
         move |ui: Ui<'_, Self>| {
-            // the border runs right up to a title, so each gets a space on both sides
-            let scratch = ui.scratch();
-            let mut padded_title = scratch.slice::<u8>(title.len() + 2);
-            padded_title.push(b' ');
-            padded_title.extend(title.bytes());
-            padded_title.push(b' ');
-            let mut padded_note = scratch.slice::<u8>(note.len() + 2);
-            padded_note.push(b' ');
-            padded_note.extend(note.bytes());
-            padded_note.push(b' ');
-            let title = std::str::from_utf8(&padded_title).unwrap();
-            let note = std::str::from_utf8(&padded_note).unwrap();
-
             let mut panel = ui
-                .clip(BoundsClip)
+                .clip(0)
                 .layout(flex::column().align(Align::Stretch))
                 .pad(Sides::xy(2, 1));
+            // the border runs right up to a title, so each gets a space on both sides
             panel.insert(
                 Block::new()
                     .background(color(Tone::Surface))
                     .border(Border::new(color(Tone::Border)).style(BorderStyle::Single))
                     .title(
-                        Title::new(title)
+                        Title::new(format_args!(" {title} "))
                             .color(color(Tone::Text))
                             .attributes(TextAttributes::BOLD),
                     )
                     .title(
-                        Title::new(note)
+                        Title::new(format_args!(" {note} "))
                             .color(color(Tone::Dim))
                             .position(TitlePosition::TopRight),
                     ),
@@ -57,7 +53,7 @@ impl Platform for TuiContext {
             panel
                 .child()
                 .item(flex::item().height(Sizing::grow()))
-                .clip(BoundsClip)
+                .clip(0)
                 .build(content);
         }
     }
@@ -66,7 +62,7 @@ impl Platform for TuiContext {
         Block::new().background(color(tone))
     }
 
-    fn text(text: &str, tone: Tone, bold: bool) -> impl Widget<Self, state::Insert> + '_ {
+    fn text<'a>(text: impl Into<StrSource<'a>>, tone: Tone, bold: bool) -> impl Widget<Self, state::Insert> + 'a {
         let attributes = if bold {
             TextAttributes::BOLD
         } else {
@@ -75,8 +71,16 @@ impl Platform for TuiContext {
         Text::new(text).color(color(tone)).attributes(attributes)
     }
 
-    fn clip() -> impl Clip<Self> {
-        BoundsClip
+    fn text_input<'a>(
+        state: &'a mut TextInputState,
+        placeholder: &'a str,
+    ) -> impl Widget<Self, Response = TextInputResponse> + 'a {
+        TextInput::new(state)
+            .placeholder(placeholder)
+            .color(color(Tone::Text))
+            .placeholder_color(color(Tone::Dim))
+            .selection_background(color(Tone::Raised))
+            .cursor_background(color(Tone::Accent))
     }
 }
 

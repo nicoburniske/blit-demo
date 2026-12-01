@@ -6,15 +6,15 @@ license = "MIT"
 publish = false
 
 [dependencies]
-blit = { git = "https://github.com/nicoburniske/blit", rev = "e82b8b480b3b7e29c6fe85982fa9bc0ad492c4d4" }
-blit-layout = { git = "https://github.com/nicoburniske/blit", rev = "e82b8b480b3b7e29c6fe85982fa9bc0ad492c4d4" }
-blit-widgets = { git = "https://github.com/nicoburniske/blit", rev = "e82b8b480b3b7e29c6fe85982fa9bc0ad492c4d4" }
-blit-tui = { git = "https://github.com/nicoburniske/blit", rev = "e82b8b480b3b7e29c6fe85982fa9bc0ad492c4d4" }
-blit-gui = { git = "https://github.com/nicoburniske/blit", rev = "e82b8b480b3b7e29c6fe85982fa9bc0ad492c4d4" }
-blit-cpu = { git = "https://github.com/nicoburniske/blit", rev = "e82b8b480b3b7e29c6fe85982fa9bc0ad492c4d4" }
-blit-desktop = { git = "https://github.com/nicoburniske/blit", rev = "e82b8b480b3b7e29c6fe85982fa9bc0ad492c4d4", default-features = false, features = ["cpu"] }
-blit-text = { git = "https://github.com/nicoburniske/blit", rev = "e82b8b480b3b7e29c6fe85982fa9bc0ad492c4d4" }
-blit-text-parley = { git = "https://github.com/nicoburniske/blit", rev = "e82b8b480b3b7e29c6fe85982fa9bc0ad492c4d4" }
+blit = { package = "blit-ui", git = "https://github.com/nicoburniske/blit", rev = "bb202ec656864108d3e64c0d13d5e1e6956e512f" }
+blit-widget = { git = "https://github.com/nicoburniske/blit", rev = "bb202ec656864108d3e64c0d13d5e1e6956e512f" }
+blit-tui = { git = "https://github.com/nicoburniske/blit", rev = "bb202ec656864108d3e64c0d13d5e1e6956e512f" }
+blit-gui = { git = "https://github.com/nicoburniske/blit", rev = "bb202ec656864108d3e64c0d13d5e1e6956e512f" }
+blit-gui-widget = { git = "https://github.com/nicoburniske/blit", rev = "bb202ec656864108d3e64c0d13d5e1e6956e512f" }
+blit-cpu = { git = "https://github.com/nicoburniske/blit", rev = "bb202ec656864108d3e64c0d13d5e1e6956e512f" }
+blit-desktop = { git = "https://github.com/nicoburniske/blit", rev = "bb202ec656864108d3e64c0d13d5e1e6956e512f", default-features = false, features = ["cpu"] }
+blit-profile = { git = "https://github.com/nicoburniske/blit", rev = "bb202ec656864108d3e64c0d13d5e1e6956e512f" }
+blit-text-parley = { git = "https://github.com/nicoburniske/blit", rev = "bb202ec656864108d3e64c0d13d5e1e6956e512f" }
 # names the window types in the headless graphics backend
 winit = { version = "0.30.13", default-features = false }
 

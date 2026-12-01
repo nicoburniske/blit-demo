@@ -5,16 +5,21 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use blit::{Clip, Constraints, KeyboardEvent, Motion, Point, Rect, Scalar, Sides, Size, Spring, Target, Ui, Widget, state};
-use blit_layout::{Align, Justify, Sizing, absolute, flex};
-use blit_widgets::interact;
+use blit::{
+    Constraints, Id, KeyboardEvent, Motion, Point, Rect, Scalar, Sides, Size, Spring, StrSource, Ui, Widget, state,
+};
+use blit_widget::{
+    interact,
+    layout::{Align, Justify, Sizing, absolute, flex},
+    scroll::{ScrollList, ScrollListState},
+    text_input::{Response as TextInputResponse, State as TextInputState},
+};
 
 pub mod gui;
-pub mod tiles;
 pub mod tui;
 
 /// everything that differs between the terminal and the desktop
-pub trait Platform: blit_widgets::Context + Sized {
+pub trait Platform: blit_widget::Context + Sized {
     /// width of one character
     const COL: Self::Scalar;
     /// height of one line
@@ -25,13 +30,20 @@ pub trait Platform: blit_widgets::Context + Sized {
     fn panel(background: Tone, border: Tone) -> impl Widget<Self, state::Insert>;
 
     /// a panel around `content`, titled with `title` and `note`
-    fn section<'a>(title: &'a str, note: &'a str, content: impl Widget<Self> + 'a) -> impl Widget<Self> + 'a;
+    fn section<'a>(
+        title: &'a str,
+        note: impl Into<StrSource<'a>>,
+        content: impl Widget<Self> + 'a,
+    ) -> impl Widget<Self> + 'a;
 
     fn fill(tone: Tone) -> impl Widget<Self, state::Insert>;
 
-    fn text(text: &str, tone: Tone, bold: bool) -> impl Widget<Self, state::Insert> + '_;
+    fn text<'a>(text: impl Into<StrSource<'a>>, tone: Tone, bold: bool) -> impl Widget<Self, state::Insert> + 'a;
 
-    fn clip() -> impl Clip<Self>;
+    fn text_input<'a>(
+        state: &'a mut TextInputState<Self::Scalar>,
+        placeholder: &'a str,
+    ) -> impl Widget<Self, Response = TextInputResponse> + 'a;
 
     /// fractions below half a character vanish in the terminal
     fn cols(n: f32) -> Self::Scalar {
@@ -43,20 +55,38 @@ pub trait Platform: blit_widgets::Context + Sized {
     }
 }
 
-pub struct Dashboard {
+pub struct Dashboard<S: Scalar> {
     pub page: Page,
     pub range: Range,
     pub collapsed: bool,
     /// deploy ids in each pipeline column
     pub pipeline: [(&'static str, Vec<usize>); 3],
+    deploys: Vec<DeployRow>,
+    log: Vec<(usize, &'static str, &'static str)>,
     next_deploy: usize,
+    search: TextInputState<S>,
+    deploys_scroll: ScrollListState<S>,
+    log_scroll: ScrollListState<S>,
     /// plays [`SCRIPT`] for recording. BLIT_DEMO_AUTOPLAY may hold a unix time in seconds so separate processes
     /// start the script together
     autoplay: Option<SystemTime>,
     /// seconds into the loop at the last frame
     clock: f32,
     /// the card being dragged by the script and where its pointer started
-    drag: Option<(Drag, f32, Option<(f32, f32)>)>,
+    drag: Option<ActiveDrag>,
+}
+
+struct DeployRow {
+    id: usize,
+    when: &'static str,
+    status: Status,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveDrag {
+    drag: Drag,
+    progress: f32,
+    origin: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -98,17 +128,36 @@ const SCRIPT: [(f32, Step); 14] = [
 ];
 
 const DRAGS: [Drag; 2] = [
-    Drag { start: 4.6, end: 5.8, id: 2, to: 2 },
-    Drag { start: 9.0, end: 10.0, id: 9, to: 1 },
+    Drag {
+        start: 4.6,
+        end: 5.8,
+        id: 2,
+        to: 2,
+    },
+    Drag {
+        start: 9.0,
+        end: 10.0,
+        id: 9,
+        to: 1,
+    },
 ];
 
-impl Default for Dashboard {
+impl<S: Scalar> Default for Dashboard<S> {
     fn default() -> Self {
         let autoplay = std::env::var("BLIT_DEMO_AUTOPLAY").ok().map(|start| {
-            start
-                .parse()
-                .map_or(SystemTime::now(), |seconds| UNIX_EPOCH + Duration::from_secs_f64(seconds))
+            start.parse().map_or(SystemTime::now(), |seconds| {
+                UNIX_EPOCH + Duration::from_secs_f64(seconds)
+            })
         });
+        let deploys = WHEN
+            .iter()
+            .enumerate()
+            .map(|(index, &when)| DeployRow {
+                id: index,
+                when,
+                status: DEPLOYS[index % DEPLOYS.len()].status,
+            })
+            .collect();
         Self {
             autoplay,
             clock: 0.0,
@@ -121,8 +170,31 @@ impl Default for Dashboard {
                 ("RUNNING", vec![3, 4]),
                 ("SHIPPED", vec![5, 6, 7, 8]),
             ],
+            deploys,
+            log: ACTIVITY.to_vec(),
             next_deploy: 9,
+            search: TextInputState::default(),
+            deploys_scroll: ScrollListState::default(),
+            log_scroll: ScrollListState::default(),
         }
+    }
+}
+
+impl<S: Scalar> Dashboard<S> {
+    fn trigger_deploy(&mut self) {
+        let id = self.next_deploy;
+        let deploy = &DEPLOYS[id % DEPLOYS.len()];
+        self.pipeline[0].1.insert(0, id);
+        self.deploys.insert(
+            0,
+            DeployRow {
+                id,
+                when: "just now",
+                status: Status::Running,
+            },
+        );
+        self.log.insert(0, (deploy.author, "triggered deploy", "just now"));
+        self.next_deploy += 1;
     }
 }
 
@@ -147,17 +219,23 @@ impl Range {
     }
 }
 
-impl<P: Platform> Widget<P> for &mut Dashboard {
+impl<P: Platform> Widget<P> for &mut Dashboard<P::Scalar> {
     type Response = ();
 
     fn build(self, mut ui: Ui<'_, P>) {
-        let spring = Spring::new(Duration::from_millis(350), 0.2);
-        let toggle = ui.interact(interact::keyboard(|event| match event {
-            KeyboardEvent::Text('s') => Some(()),
+        let spring = Spring::new(0.35, 0.2);
+        let shortcut = ui.interact(interact::keyboard(|event| match event {
+            KeyboardEvent::Text("s") => Some('s'),
+            KeyboardEvent::Text("/") => Some('/'),
             _ => None,
         }));
-        if toggle.is_some() {
+        if shortcut == Some('s') {
             self.collapsed = !self.collapsed;
+        }
+        let search_scope = ui.scope();
+        let search_id = ui.resolve(search_scope, 0);
+        if shortcut == Some('/') {
+            ui.node(search_id).focus();
         }
         // the script is a function of wall clock time since the shared start, so every platform plays the same
         // frames. the last steps restore the first frame so the clip loops
@@ -173,7 +251,8 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                     if now < self.clock {
                         self.clock = 0.0;
                     }
-                    for &(_, step) in SCRIPT.iter().filter(|(at, _)| (self.clock..now).contains(at)) {
+                    let clock = self.clock;
+                    for &(_, step) in SCRIPT.iter().filter(|(at, _)| (clock..now).contains(at)) {
                         match step {
                             Step::Range(range) => self.range = range,
                             Step::Page(page) => self.page = page,
@@ -184,22 +263,22 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                                 }
                                 self.pipeline[column].1.insert(row, id);
                             }
-                            Step::Deploy => {
-                                self.pipeline[0].1.push(self.next_deploy);
-                                self.next_deploy += 1;
-                            }
+                            Step::Deploy => self.trigger_deploy(),
                             Step::Reset => {
-                                let fresh = Dashboard::default();
+                                let fresh = Dashboard::<P::Scalar>::default();
                                 self.pipeline = fresh.pipeline;
+                                self.deploys = fresh.deploys;
+                                self.log = fresh.log;
                                 self.next_deploy = fresh.next_deploy;
                             }
                         }
                     }
                     self.clock = now;
                     let drag = DRAGS.iter().find(|drag| (drag.start..drag.end).contains(&now));
-                    self.drag = drag.map(|&drag| {
-                        let origin = self.drag.and_then(|(_, _, origin)| origin);
-                        (drag, (now - drag.start) / (drag.end - drag.start), origin)
+                    self.drag = drag.map(|&drag| ActiveDrag {
+                        drag,
+                        progress: (now - drag.start) / (drag.end - drag.start),
+                        origin: self.drag.and_then(|active| active.origin),
                     });
                 }
             }
@@ -214,10 +293,10 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
         {
             let mut sidebar = root
                 .child()
-                .item(flex::item().width(Sizing::fixed(width)))
+                .item(flex::item().width(width))
                 .motion(Motion::new(spring).width())
-                .clip(P::clip())
-                .layout(flex::row().overflow(true).align(Align::Stretch));
+                .clip(P::Scalar::ZERO)
+                .layout(flex::row().align(Align::Stretch));
             sidebar.insert(P::fill(Tone::Sidebar));
             // collapsed content follows the springing width so its icons stay centered
             let nav_width = if collapsed {
@@ -245,20 +324,14 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                         return;
                     }
                     {
-                        let mut marker = row.child().item(
-                            flex::item()
-                                .width(Sizing::fixed(P::cols(0.5)))
-                                .height(Sizing::fixed(row_height)),
-                        );
+                        let mut marker = row.child().item(flex::item().width(P::cols(0.5)).height(row_height));
                         if selected {
                             marker.insert(P::fill(Tone::Accent));
                         }
                     }
+                    row.child().item(flex::item().width(P::cols(1.5))).insert(());
                     row.child()
-                        .item(flex::item().width(Sizing::fixed(P::cols(1.5))))
-                        .insert(());
-                    row.child()
-                        .item(flex::item().width(Sizing::fixed(P::cols(2.5))))
+                        .item(flex::item().width(P::cols(2.5)))
                         .insert(P::text(icon, tone, true));
                     let tone = if selected { Tone::Text } else { Tone::Muted };
                     row.child().insert(P::text(label, tone, selected));
@@ -272,11 +345,9 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                     tile.child().insert(P::text(text, Tone::Background, true));
                 }
             };
-            let tile = flex::item()
-                .width(Sizing::fixed(P::cols(3.0)))
-                .height(Sizing::fixed(P::rows(1.0)));
+            let tile = flex::item().width(P::cols(3.0)).height(P::rows(1.0));
             {
-                let mut logo = nav.child().item(flex::item().height(Sizing::fixed(row_height)));
+                let mut logo = nav.child().item(flex::item().height(row_height));
                 let press = logo.interact(interact::press());
                 if press.clicked {
                     self.collapsed = !self.collapsed;
@@ -292,29 +363,21 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                         .build(mark(if press.hovered { "»" } else { "C" }));
                 } else {
                     logo.child()
-                        .item(flex::item().width(Sizing::fixed(P::cols(0.5) + P::cols(0.5))))
+                        .item(flex::item().width(P::cols(0.5) + P::cols(0.5)))
                         .insert(());
                     logo.child().item(tile).build(mark("C"));
+                    logo.child().item(flex::item().width(P::cols(0.5))).insert(());
                     logo.child()
-                        .item(flex::item().width(Sizing::fixed(P::cols(0.5))))
-                        .insert(());
-                    logo.child().item(flex::item().width(Sizing::grow())).insert(P::text(
-                        "cursus",
-                        Tone::Text,
-                        true,
-                    ));
+                        .item(flex::item().width(Sizing::grow()))
+                        .insert(P::text("cursus", Tone::Text, true));
                     let tone = if press.hovered { Tone::Text } else { Tone::Dim };
                     logo.child().insert(P::text("«", tone, true));
-                    logo.child()
-                        .item(flex::item().width(Sizing::fixed(P::cols(1.5))))
-                        .insert(());
+                    logo.child().item(flex::item().width(P::cols(1.5))).insert(());
                 }
             }
-            nav.child()
-                .item(flex::item().height(Sizing::fixed(P::rows(1.0))))
-                .insert(());
-            for (index, (icon, label, page)) in PAGES.into_iter().enumerate() {
-                let mut item = nav.child_id(index).item(flex::item().height(Sizing::fixed(row_height)));
+            nav.child().item(flex::item().height(P::rows(1.0))).insert(());
+            for (icon, label, page) in PAGES {
+                let mut item = nav.child().item(flex::item().height(row_height));
                 let press = item.interact(interact::press());
                 if press.clicked {
                     self.page = page;
@@ -326,7 +389,7 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
         let mut main = root
             .child()
             .item(flex::item().width(Sizing::grow()))
-            .clip(P::clip())
+            .clip(P::Scalar::ZERO)
             .layout(flex::column().gap(P::rows(1.0)).align(Align::Stretch))
             .pad(Sides::xy(P::cols(2.0), P::rows(1.0)));
 
@@ -337,7 +400,7 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                 let mut title = header
                     .child()
                     .item(flex::item().width(Sizing::grow()))
-                    .clip(P::clip())
+                    .clip(P::Scalar::ZERO)
                     .layout(flex::column());
                 let heading = match self.page {
                     Page::Overview => "OVERVIEW",
@@ -349,23 +412,45 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                     .insert(P::text(SUBTITLES[self.range.index()], Tone::Muted, false));
             }
             {
+                let focused = header.node(search_id).focused();
                 let mut search = header
                     .child()
                     .item(
                         flex::item()
                             .width(Sizing::grow_range(P::Scalar::ZERO, P::cols(36.0)))
-                            .height(Sizing::fixed(P::CONTROL)),
+                            .height(P::CONTROL),
                     )
-                    .clip(P::clip())
+                    .clip(P::Scalar::ZERO)
                     .layout(flex::row().align(Align::Center).gap(P::cols(1.0)))
                     .pad(Sides::xy(P::cols(2.0), P::Scalar::ZERO));
-                search.insert(P::fill(Tone::Surface));
-                search
-                    .child()
+                if focused {
+                    search.insert(P::panel(Tone::Surface, Tone::Accent));
+                } else {
+                    search.insert(P::fill(Tone::Surface));
+                }
+                if search.interact(interact::press()).clicked {
+                    search.node(search_id).focus();
+                }
+                let response = search
+                    .child_in(search_scope, 0)
                     .item(flex::item().width(Sizing::grow()))
-                    .clip(P::clip())
-                    .insert(P::text("grep services, deploys", Tone::Dim, false));
-                search.child().insert(P::text("/", Tone::Dim, false));
+                    .build(P::text_input(&mut self.search, "filter services, deploys"));
+                if response.changed {
+                    self.deploys_scroll = ScrollListState::default();
+                    self.log_scroll = ScrollListState::default();
+                }
+                if self.search.value().is_empty() {
+                    search.child().insert(P::text("/", Tone::Dim, false));
+                } else {
+                    let mut clear = search.child();
+                    let press = clear.interact(interact::press());
+                    if press.clicked {
+                        self.search = TextInputState::default();
+                        self.deploys_scroll = ScrollListState::default();
+                        self.log_scroll = ScrollListState::default();
+                    }
+                    clear.insert(P::text("×", if press.hovered { Tone::Text } else { Tone::Dim }, true));
+                }
             }
             {
                 let mut ranges = header.child().layout(flex::row().gap(P::cols(1.0)));
@@ -380,11 +465,8 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                     }
                 }
             }
-            header.child().build(Button::new("EXPORT", Kind::Normal));
             if header.child().build(Button::new("DEPLOY", Kind::Primary)) {
-                self.pipeline[0].1.push(self.next_deploy);
-                self.next_deploy += 1;
-                self.page = Page::Pipeline;
+                self.trigger_deploy();
             }
         }
 
@@ -409,7 +491,7 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                         }
                         let mut bars = card
                             .child()
-                            .item(flex::item().height(Sizing::fixed(P::rows(3.0))))
+                            .item(flex::item().height(P::rows(3.0)))
                             .layout(flex::row().gap(P::cols(1.0)).align(Align::End));
                         let shift = range * 3;
                         for bar in 0..stat.bars.len() {
@@ -419,7 +501,7 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                             } else {
                                 Tone::BarDim
                             };
-                            bars.child_id(bar)
+                            bars.child()
                                 .item(flex::item().width(Sizing::grow()).height(Sizing::percent(value)))
                                 .motion(Motion::new(spring).height())
                                 .insert(P::fill(tone));
@@ -443,7 +525,7 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                                 {
                                     let mut axis = chart
                                         .child()
-                                        .item(flex::item().width(Sizing::fixed(P::cols(3.0))))
+                                        .item(flex::item().width(P::cols(3.0)))
                                         .layout(flex::column().justify(Justify::SpaceBetween));
                                     for label in ["40", "30", "20", "10", "0"] {
                                         axis.child().insert(P::text(label, Tone::Dim, false));
@@ -460,6 +542,7 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                                         .child()
                                         .item(flex::item().height(Sizing::grow()))
                                         .layout(flex::row().gap(P::cols(GAPS[range])).align(Align::End));
+                                    let day_scope = bars.scope();
                                     let first = REQUESTS.len() - days;
                                     for (day, &value) in REQUESTS.iter().enumerate().skip(first) {
                                         let tone = if day == REQUESTS.len() - 1 {
@@ -469,7 +552,7 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                                         } else {
                                             Tone::Bar
                                         };
-                                        bars.child_id(day)
+                                        bars.child_in(day_scope, day)
                                             .item(
                                                 flex::item()
                                                     .width(Sizing::grow())
@@ -489,12 +572,11 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                         .child()
                         .item(flex::item().width(Sizing::grow()))
                         .build(P::section("TRAFFIC BY PROVINCE", "share", |ui: Ui<'_, P>| {
-                            let mut list =
-                                ui.layout(flex::column().overflow(true).gap(P::rows(0.6)).align(Align::Stretch));
+                            let mut list = ui.layout(flex::column().gap(P::rows(0.6)).align(Align::Stretch));
                             for (index, (name, tone)) in REGIONS.iter().enumerate() {
                                 let (share, label) = SHARES[range][index];
                                 let mut region = list
-                                    .child_id(index)
+                                    .child()
                                     .layout(flex::column().gap(P::rows(0.2)).align(Align::Stretch));
                                 {
                                     let mut line = region.child().layout(flex::row());
@@ -507,7 +589,7 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                                 }
                                 let mut track = region
                                     .child()
-                                    .item(flex::item().height(Sizing::fixed(P::rows(0.5))))
+                                    .item(flex::item().height(P::rows(0.5)))
                                     .layout(flex::row().align(Align::Stretch));
                                 track.insert(P::fill(Tone::Track));
                                 track
@@ -519,90 +601,151 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                         }));
                 }
 
+                let query = self.search.value().trim();
+                let deploy_matches = |entry: &DeployRow| {
+                    if query.is_empty() {
+                        return true;
+                    }
+                    let deploy = &DEPLOYS[entry.id % DEPLOYS.len()];
+                    let author = &AUTHORS[deploy.author];
+                    contains_ignore_case(deploy.id, query)
+                        || contains_ignore_case(deploy.service, query)
+                        || contains_ignore_case(deploy.env, query)
+                        || contains_ignore_case(entry.status.label(), query)
+                        || contains_ignore_case(author.name, query)
+                };
+                let log_matches = |&(author, action, _): &(usize, &str, &str)| {
+                    query.is_empty()
+                        || contains_ignore_case(AUTHORS[author].name, query)
+                        || contains_ignore_case(action, query)
+                };
+                let deploy_total = self.deploys.len();
+                let deploy_count = if query.is_empty() {
+                    deploy_total
+                } else {
+                    self.deploys.iter().filter(|e| deploy_matches(e)).count()
+                };
+                let log_count = if query.is_empty() {
+                    self.log.len()
+                } else {
+                    self.log.iter().filter(|e| log_matches(e)).count()
+                };
+
                 let mut bottom = main
                     .child()
                     .item(flex::item().height(Sizing::grow()).weight(1.4))
                     .layout(flex::row().gap(P::cols(2.0)).align(Align::Stretch));
+                let deploys = &self.deploys;
+                let deploys_scroll = &mut self.deploys_scroll;
+                let deploys_all = format_args!("{deploy_total} in the last hour");
+                let deploys_filtered = format_args!("{deploy_count} of {deploy_total} matching");
+                let deploys_note = if query.is_empty() {
+                    deploys_all
+                } else {
+                    deploys_filtered
+                };
                 bottom
                     .child()
                     .item(flex::item().width(Sizing::grow()).weight(2.6))
-                    .build(P::section(
-                        "RECENT DEPLOYS",
-                        "15 in the last hour",
-                        |ui: Ui<'_, P>| {
-                            let mut table = ui.layout(flex::column().overflow(true).align(Align::Stretch));
-                            {
-                                let mut head = table
-                                    .child()
-                                    .layout(flex::row())
-                                    .pad(Sides::xy(P::cols(1.0), P::rows(0.0)));
-                                head.insert(P::fill(Tone::Raised));
-                                for (label, width) in COLUMNS {
-                                    head.child()
-                                        .item(flex::item().width(Sizing::fixed(P::cols(width))))
-                                        .insert(P::text(label, Tone::Dim, false));
-                                }
-                                head.child().item(flex::item().width(Sizing::grow())).insert(());
-                                head.child().insert(P::text("WHEN", Tone::Dim, false));
-                            }
-                            table
+                    .build(P::section("RECENT DEPLOYS", deploys_note, |ui: Ui<'_, P>| {
+                        let mut table = ui.layout(flex::column().align(Align::Stretch));
+                        {
+                            let mut head = table
                                 .child()
-                                .item(flex::item().height(Sizing::fixed(P::rows(0.4))))
-                                .insert(());
-                            for (index, when) in WHEN.iter().enumerate() {
-                                let deploy = &DEPLOYS[index % DEPLOYS.len()];
-                                let mut row = table
-                                    .child_id(index)
-                                    .layout(flex::row().align(Align::Center))
-                                    .pad(Sides::xy(P::cols(1.0), P::rows(0.1)));
-                                let press = row.interact(interact::press());
-                                if press.hovered {
-                                    row.insert(P::fill(Tone::Surface));
-                                }
-                                let cells = [
-                                    (deploy.id, Tone::Muted),
-                                    (deploy.service, Tone::Text),
-                                    (deploy.env, Tone::Muted),
-                                ];
-                                for (cell, (text, tone)) in cells.into_iter().enumerate() {
-                                    row.child()
-                                        .item(flex::item().width(Sizing::fixed(P::cols(COLUMNS[cell].1))))
-                                        .insert(P::text(text, tone, false));
-                                }
-                                {
-                                    let mut status = row
-                                        .child()
-                                        .item(flex::item().width(Sizing::fixed(P::cols(COLUMNS[3].1))))
-                                        .layout(flex::row());
-                                    let tone = deploy.status.tone();
-                                    status.child().insert(P::text("● ", tone, false));
-                                    status.child().insert(P::text(deploy.status.label(), tone, false));
-                                }
-                                row.child()
-                                    .item(flex::item().width(Sizing::fixed(P::cols(COLUMNS[4].1))))
-                                    .insert(P::text(deploy.duration, Tone::Muted, false));
-                                {
-                                    let author = &AUTHORS[deploy.author];
-                                    let mut who = row
-                                        .child()
-                                        .item(flex::item().width(Sizing::fixed(P::cols(COLUMNS[5].1))))
-                                        .layout(flex::row().gap(P::cols(1.0)));
-                                    who.child().build(badge(author.initials, author.tone));
-                                    who.child().insert(P::text(author.name, Tone::Text, false));
-                                }
-                                row.child().item(flex::item().width(Sizing::grow())).insert(());
-                                row.child().insert(P::text(when, Tone::Dim, false));
+                                .layout(flex::row())
+                                .pad(Sides::xy(P::cols(1.0), P::rows(0.0)));
+                            head.insert(P::fill(Tone::Raised));
+                            for (label, width) in COLUMNS {
+                                head.child().item(flex::item().width(P::cols(width))).insert(P::text(
+                                    label,
+                                    Tone::Dim,
+                                    false,
+                                ));
                             }
-                        },
-                    ));
+                            head.child().item(flex::item().width(Sizing::grow())).insert(());
+                            head.child().insert(P::text("WHEN", Tone::Dim, false));
+                        }
+                        table.child().item(flex::item().height(P::rows(0.4))).insert(());
+                        let mut list = ScrollList::new(deploys_scroll)
+                            .count(deploy_count)
+                            .animation(spring)
+                            .minimum_thumb_extent(P::rows(2.0))
+                            .begin(table.child().item(flex::item().height(Sizing::grow())));
+                        while let Some((index, ui)) = list.next() {
+                            let entry = if query.is_empty() {
+                                &deploys[index]
+                            } else {
+                                deploys.iter().filter(|e| deploy_matches(e)).nth(index).unwrap()
+                            };
+                            let deploy = &DEPLOYS[entry.id % DEPLOYS.len()];
+                            let mut row = ui
+                                .layout(flex::row().align(Align::Center))
+                                .pad(Sides::xy(P::cols(1.0), P::rows(0.1)));
+                            let press = row.interact(interact::press());
+                            if press.hovered {
+                                row.insert(P::fill(Tone::Surface));
+                            }
+                            let cells = [
+                                (deploy.id, Tone::Muted),
+                                (deploy.service, Tone::Text),
+                                (deploy.env, Tone::Muted),
+                            ];
+                            for (cell, (text, tone)) in cells.into_iter().enumerate() {
+                                row.child()
+                                    .item(flex::item().width(P::cols(COLUMNS[cell].1)))
+                                    .insert(P::text(text, tone, false));
+                            }
+                            row.child()
+                                .item(flex::item().width(P::cols(COLUMNS[3].1)))
+                                .insert(P::text(
+                                    format_args!("● {}", entry.status.label()),
+                                    entry.status.tone(),
+                                    false,
+                                ));
+                            row.child()
+                                .item(flex::item().width(P::cols(COLUMNS[4].1)))
+                                .insert(P::text(deploy.duration, Tone::Muted, false));
+                            {
+                                let author = &AUTHORS[deploy.author];
+                                let mut who = row
+                                    .child()
+                                    .item(flex::item().width(P::cols(COLUMNS[5].1)))
+                                    .layout(flex::row().gap(P::cols(1.0)));
+                                who.child().build(badge(author.initials, author.tone));
+                                who.child().insert(P::text(author.name, Tone::Text, false));
+                            }
+                            row.child().item(flex::item().width(Sizing::grow())).insert(());
+                            row.child().insert(P::text(entry.when, Tone::Dim, false));
+                        }
+                        list.scrollbar(scroll_track, scroll_thumb);
+                    }));
+                let log = &self.log;
+                let log_scroll = &mut self.log_scroll;
+                let log_filtered = format_args!("{log_count} matching");
+                let log_note = if query.is_empty() {
+                    StrSource::from("live")
+                } else {
+                    StrSource::from(log_filtered)
+                };
                 bottom
                     .child()
                     .item(flex::item().width(Sizing::grow()))
-                    .build(P::section("LOG", "live", |ui: Ui<'_, P>| {
-                        let mut feed = ui.layout(flex::column().overflow(true).gap(P::rows(0.6)).align(Align::Stretch));
-                        for (index, (author, action, when)) in ACTIVITY.iter().enumerate() {
-                            let author = &AUTHORS[*author];
-                            let mut item = feed.child_id(index).layout(flex::row().gap(P::cols(1.0)));
+                    .build(P::section("LOG", log_note, |ui: Ui<'_, P>| {
+                        let mut list = ScrollList::new(log_scroll)
+                            .count(log_count)
+                            .animation(spring)
+                            .minimum_thumb_extent(P::rows(2.0))
+                            .begin(ui);
+                        while let Some((index, ui)) = list.next() {
+                            let &(author, action, when) = if query.is_empty() {
+                                &log[index]
+                            } else {
+                                log.iter().filter(|e| log_matches(e)).nth(index).unwrap()
+                            };
+                            let author = &AUTHORS[author];
+                            let mut item = ui
+                                .layout(flex::row().gap(P::cols(1.0)))
+                                .pad(Sides::new().bottom(P::rows(0.6)));
                             item.child().build(badge(author.initials, author.tone));
                             let mut text = item.child().layout(flex::column());
                             {
@@ -612,62 +755,83 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                             }
                             text.child().insert(P::text(when, Tone::Dim, false));
                         }
+                        list.scrollbar(scroll_track, scroll_thumb);
                     }));
             }
             Page::Pipeline => {
-                let card_height = Sizing::fixed(P::rows(4.0));
+                let query = self.search.value().trim();
+                let card_height = P::rows(4.0);
                 let mut board = main
                     .child()
                     .item(flex::item().height(Sizing::grow()))
                     .layout(flex::row().gap(P::cols(2.0)).align(Align::Stretch));
                 // cards are keyed in the board's scope, so they keep their state when they change columns
-                let scope = board.scope();
+                let (lanes, tiles) = (board.scope(), board.scope());
                 let mut dragged = None;
                 // the scripted drag aims for a column, so the columns are read before any is borrowed
-                let columns = [0, 1, 2].map(|index| board.at(self.pipeline[index].0).area());
+                let columns = [0, 1, 2].map(|index| {
+                    let lane = board.resolve(lanes, index);
+                    board.node(lane).area()
+                });
                 let script = self.drag;
                 let mut origin = None;
-                for (name, cards) in self.pipeline.iter() {
+                for (index, (name, cards)) in self.pipeline.iter().enumerate() {
                     let mut column = board
-                        .child_id(*name)
+                        .child_in(lanes, index)
                         .item(flex::item().width(Sizing::grow()))
                         .layout(flex::column().gap(P::rows(0.5)).align(Align::Stretch))
                         .pad(Sides::xy(P::cols(2.0), P::rows(1.0)));
                     column.insert(P::panel(Tone::Surface, Tone::Border));
                     column.child().insert(P::text(name, Tone::Muted, true));
                     for &id in cards {
-                        let mut node = column.child_in(scope, id);
-                        let response = node.interact(interact::drag());
+                        if !query.is_empty() {
+                            let deploy = &DEPLOYS[id % DEPLOYS.len()];
+                            let author = &AUTHORS[deploy.author];
+                            if !(contains_ignore_case(deploy.id, query)
+                                || contains_ignore_case(deploy.service, query)
+                                || contains_ignore_case(deploy.env, query)
+                                || contains_ignore_case(author.name, query))
+                            {
+                                continue;
+                            }
+                        }
+                        let node_id = column.resolve(tiles, id);
+                        let response = column.node(node_id).interact(interact::drag());
                         if response.active {
                             dragged = Some((id, response.position));
                         }
-                        let scripted = script
-                            .filter(|(drag, ..)| drag.id == id)
-                            .zip(node.area())
-                            .and_then(|((drag, progress, start), area)| {
-                                let to = columns[drag.to]?;
-                                let half = (area.width.to_f32() / 2.0, area.height.to_f32() / 2.0);
-                                let start = start.unwrap_or((area.x.to_f32() + half.0, area.y.to_f32() + half.1));
-                                origin = Some(start);
-                                let eased = progress * progress * (3.0 - 2.0 * progress);
-                                let end = (
-                                    to.x.to_f32() + to.width.to_f32() / 2.0,
-                                    to.y.to_f32() + to.height.to_f32() * 0.55,
-                                );
-                                let arc = (progress * std::f32::consts::PI).sin() * to.height.to_f32() * 0.12;
-                                let x = start.0 + (end.0 - start.0) * eased;
-                                let y = start.1 + (end.1 - start.1) * eased - arc;
-                                dragged = Some((id, Point::new(P::Scalar::from_f32(x), P::Scalar::from_f32(y))));
-                                Some(Rect {
-                                    x: P::Scalar::from_f32(x - half.0),
-                                    y: P::Scalar::from_f32(y - half.1),
-                                    ..area
-                                })
-                            });
+                        let area = column.node(node_id).area();
+                        let scripted =
+                            script
+                                .filter(|active| active.drag.id == id)
+                                .zip(area)
+                                .and_then(|(active, area)| {
+                                    let to = columns[active.drag.to]?;
+                                    let half = (area.width.to_f32() / 2.0, area.height.to_f32() / 2.0);
+                                    let start = active
+                                        .origin
+                                        .unwrap_or((area.x.to_f32() + half.0, area.y.to_f32() + half.1));
+                                    origin = Some(start);
+                                    let progress = active.progress;
+                                    let eased = progress * progress * (3.0 - 2.0 * progress);
+                                    let end = (
+                                        to.x.to_f32() + to.width.to_f32() / 2.0,
+                                        to.y.to_f32() + to.height.to_f32() * 0.55,
+                                    );
+                                    let arc = (progress * std::f32::consts::PI).sin() * to.height.to_f32() * 0.12;
+                                    let x = start.0 + (end.0 - start.0) * eased;
+                                    let y = start.1 + (end.1 - start.1) * eased - arc;
+                                    dragged = Some((id, Point::new(P::Scalar::from_f32(x), P::Scalar::from_f32(y))));
+                                    Some(Rect {
+                                        x: P::Scalar::from_f32(x - half.0),
+                                        y: P::Scalar::from_f32(y - half.1),
+                                        ..area
+                                    })
+                                });
                         // it stays lifted on the release frame and lands from there the next
                         let lifted = scripted.or_else(|| {
                             (response.active || response.released)
-                                .then(|| node.area())
+                                .then_some(area)
                                 .flatten()
                                 .map(|area| Rect {
                                     x: area.x + response.delta.x,
@@ -676,24 +840,29 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                                 })
                         });
                         let Some(area) = lifted else {
-                            node.item(flex::item().height(card_height))
-                                .motion(Motion::new(spring).position().lift(Target::ROOT))
+                            column
+                                .child_in(tiles, id)
+                                .item(flex::item().height(card_height))
+                                .motion(Motion::new(spring).position().lift(Id::ROOT))
                                 .build(card(id, false));
                             continue;
                         };
-                        node.place(
-                            Target::ROOT,
-                            absolute::place()
-                                .x(area.x)
-                                .y(area.y)
-                                .width(absolute::Sizing::fixed(area.width))
-                                .height(absolute::Sizing::fixed(area.height)),
-                        )
-                        .parent(Target::ROOT)
-                        .z_index(1)
-                        // no properties so it follows the pointer exactly and keeps its motion state
-                        .motion(Motion::new(spring))
-                        .build(card(id, true));
+                        column
+                            .place_in(
+                                tiles,
+                                id,
+                                Id::ROOT,
+                                absolute::place()
+                                    .x(area.x)
+                                    .y(area.y)
+                                    .width(area.width)
+                                    .height(area.height),
+                            )
+                            .parent(Id::ROOT)
+                            .z_index(1)
+                            // no properties so it follows the pointer exactly and keeps its motion state
+                            .motion(Motion::new(spring))
+                            .build(card(id, true));
                         // the gap where it lands
                         column
                             .child()
@@ -701,23 +870,24 @@ impl<P: Platform> Widget<P> for &mut Dashboard {
                             .insert(P::panel(Tone::Background, Tone::Border));
                     }
                 }
-                if let Some((_, _, start)) = &mut self.drag {
-                    *start = origin;
+                if let Some(active) = &mut self.drag {
+                    active.origin = origin;
                 }
                 // the dragged card moves to the column under the pointer, after the cards above the pointer
                 if let Some((id, pointer)) = dragged
-                    && let Some(column) = self
-                        .pipeline
-                        .iter()
-                        .position(|(name, _)| board.at(*name).area().is_some_and(|area| area.contains(pointer)))
+                    && let Some(column) = (0..self.pipeline.len()).position(|index| {
+                        let lane = board.resolve(lanes, index);
+                        board.node(lane).area().is_some_and(|area| area.contains(pointer))
+                    })
                 {
                     let row = self.pipeline[column]
                         .1
                         .iter()
                         .filter(|&&other| other != id)
                         .filter(|&&other| {
+                            let tile = board.resolve(tiles, other);
                             board
-                                .at(Target::THIS.scoped(other))
+                                .node(tile)
                                 .area()
                                 .is_some_and(|area| area.y.lerp(area.y + area.height, 0.5) < pointer.y)
                         })
@@ -754,12 +924,33 @@ fn card<P: Platform>(id: usize, lifted: bool) -> impl Widget<P> {
     }
 }
 
-fn badge<P: Platform>(text: &str, tone: Tone) -> impl Widget<P> + '_ {
+fn badge<'a, P: Platform>(text: &'a str, tone: Tone) -> impl Widget<P> + 'a {
     move |ui: Ui<'_, P>| {
         let mut badge = ui.layout(flex::row()).pad(Sides::xy(P::cols(0.6), P::rows(0.0)));
         badge.insert(P::fill(tone));
         badge.child().insert(P::text(text, Tone::Background, true));
     }
+}
+
+fn scroll_track<P: Platform>(ui: Ui<'_, P>) {
+    let width = P::cols(0.6).max(P::Scalar::from_f32(1.0));
+    let mut ui = ui.constrain(Constraints {
+        min: Size::new(width, P::Scalar::from_f32(1.0)),
+        max: Size::uniform(P::Scalar::UNBOUNDED),
+    });
+    ui.insert(P::fill(Tone::Track));
+}
+
+fn scroll_thumb<P: Platform>(mut ui: Ui<'_, P>, active: bool) {
+    ui.insert(P::fill(if active { Tone::Accent } else { Tone::Border }));
+}
+
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    needle.is_empty()
+        || haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1105,9 +1296,10 @@ const DEPLOYS: [Deploy; 10] = [
     },
 ];
 
-const WHEN: [&str; 15] = [
+const WHEN: [&str; 25] = [
     "1m ago", "4m ago", "7m ago", "10m ago", "13m ago", "16m ago", "19m ago", "22m ago", "25m ago", "28m ago",
-    "31m ago", "34m ago", "37m ago", "40m ago", "43m ago",
+    "31m ago", "34m ago", "37m ago", "40m ago", "43m ago", "46m ago", "49m ago", "52m ago", "55m ago", "58m ago",
+    "1h ago", "2h ago", "3h ago", "4h ago", "5h ago",
 ];
 
 struct Author {

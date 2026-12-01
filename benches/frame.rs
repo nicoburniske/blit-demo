@@ -5,9 +5,9 @@
 //! - `repaint` draws every cell or pixel again
 //! - `animate` switches the chart range and steps through the springs, per frame
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use blit::{Frame, FrameInfo, Input, Size};
+use blit::{FrameInfo, Size, Tree, input::Input};
 use blit_demo::{Dashboard, Range, gui::Headless};
 use blit_desktop::{DesktopContext, GraphicsBackend};
 use blit_tui::{RendererConfig, TuiContext};
@@ -24,9 +24,9 @@ mod tui {
     use super::*;
 
     struct Session {
-        frame: Frame<TuiContext>,
+        tree: Tree<TuiContext>,
         context: TuiContext,
-        dashboard: Dashboard,
+        dashboard: Dashboard<i32>,
         time: Duration,
     }
 
@@ -35,7 +35,7 @@ mod tui {
             let mut context = TuiContext::default();
             context.renderer.resize(RendererConfig::new().columns(230).rows(70));
             let mut session = Self {
-                frame: Frame::default(),
+                tree: Tree::default(),
                 context,
                 dashboard: Dashboard::default(),
                 time: Duration::ZERO,
@@ -49,20 +49,26 @@ mod tui {
 
         fn build_layout(&mut self) {
             self.time += FRAME;
+            self.context.store.clear();
             let dashboard = &mut self.dashboard;
-            self.frame.build(
+            self.tree.build(
                 &mut self.context,
                 FrameInfo::new(Size::new(230, 70)),
                 self.time,
                 Input::None,
                 |ui: blit::Ui<'_, TuiContext>| ui.build(dashboard),
             );
-            self.frame.layout(&mut self.context);
+            self.tree.layout(&mut self.context);
         }
 
         fn paint(&mut self) {
             self.context.renderer.begin_frame();
-            self.frame.paint(&mut self.context);
+            self.tree.paint(
+                &mut self.context,
+                |cx, area, _| cx.renderer.push_clip(area),
+                |cx| cx.renderer.pop_clip(),
+            );
+            self.context.store.clear();
             self.context.renderer.end_frame();
         }
 
@@ -125,16 +131,16 @@ mod gui {
     const LOGICAL: Size<f32> = Size::new(2560.0, 1440.0);
 
     struct Session {
-        frame: Frame<DesktopContext<Headless>>,
+        tree: Tree<DesktopContext<Headless>>,
         context: DesktopContext<Headless>,
-        dashboard: Dashboard,
+        dashboard: Dashboard<f32>,
         time: Duration,
     }
 
     impl Session {
         fn new() -> Self {
             let mut session = Self {
-                frame: Frame::default(),
+                tree: Tree::default(),
                 context: DesktopContext::new(Headless::new(5120, 2880, 2.0)),
                 dashboard: Dashboard::default(),
                 time: Duration::ZERO,
@@ -149,19 +155,26 @@ mod gui {
             self.time += FRAME;
             let dashboard = &mut self.dashboard;
             self.context.graphics.reset_frame();
-            self.frame.build(
+            self.tree.build(
                 &mut self.context,
                 FrameInfo::new(LOGICAL),
                 self.time,
                 Input::None,
                 |ui: blit::Ui<'_, DesktopContext<Headless>>| ui.build(dashboard),
             );
-            self.frame.layout(&mut self.context);
+            self.tree.layout(&mut self.context);
         }
 
         fn paint(&mut self) {
-            self.frame.paint(&mut self.context);
-            self.context.graphics.render().unwrap();
+            self.tree.paint(
+                &mut self.context,
+                |cx, area, radius| cx.graphics.push_clip(area, radius),
+                |cx| cx.graphics.pop_clip(),
+            );
+            self.context
+                .graphics
+                .render(&mut self.context.profiler, Instant::now())
+                .unwrap();
         }
 
         fn step(&mut self) {
